@@ -5,6 +5,7 @@ import { hold } from './incidents.js';
 import {
   commandView, confirmsPhysicalState, createCommand, expireCommand, loadCommand,
 } from '../control/outbox.js';
+import { leaveGroup } from './groups.js';
 
 export function loadFloor(tx, zone) {
   return tx.get('zone', zone.id) ?? {
@@ -48,20 +49,23 @@ function transition(tx, session, phase, now, details) {
   });
 }
 
-export function start(tx, zone, state, input, actor, now) {
-  if (input.guests > zone.capacity || input.durationMs > zone.maxRunMs) {
+export function start(tx, zone, state, input, actor, now, group = null, groupOrdinal = 0, options = {}) {
+  if (!options.skipAdmission && (input.guests > zone.capacity || input.durationMs > zone.maxRunMs)) {
     conflict('session_limits', 'The requested group or duration exceeds this zone limits', {
       maxGuests: zone.capacity, maxRunMs: zone.maxRunMs,
     });
   }
   const signals = zoneSignals(tx, zone, now);
-  const reasons = admissionReasons(state, signals, zone, input.guests);
+  const reasons = options.skipAdmission
+    ? []
+    : admissionReasons(state, signals, zone, input.guests, options.groupOccupied ?? false);
   if (reasons.length) {
     conflict('admission_blocked', 'The zone is not ready for this group', { reasons });
   }
   const id = tx.allocate('session');
   tx.record('session_requested', now, {
     zone: zone.id, session: id, actor, program: input.program, guests: input.guests, durationMs: input.durationMs,
+    group: group?.id ?? null,
     supportingSamples: Object.fromEntries(Object.entries(signals).map(([role, signal]) => [
       role, { generation: signal.generation, seq: signal.sample.seq },
     ])),
@@ -72,19 +76,31 @@ export function start(tx, zone, state, input, actor, now) {
     commandId: null, startedBy: null, outcome: null, stop: null,
     controllerGeneration: signals.controller.generation,
   };
+  if (group) {
+    session.group = group.id;
+    session.groupOrdinal = groupOrdinal;
+  }
   const command = createCommand(tx, zone, session, 'start', signals.controller, state, now);
   session.commandId = command.id;
   state.current = id;
   transition(tx, session, 'starting', now, { actor });
-  return sessionView(tx, session);
+  return session;
 }
 
-function finish(tx, state, session, command, now, outcome, reason) {
+export function finish(tx, state, session, command, now, outcome, reason) {
   expireCommand(tx, command, now, reason);
   session.endedAt = now;
   session.outcome = outcome;
   state.current = null;
   state.lastSession = session.id;
+  const { group } = session;
+  if (group) {
+    // A grouped cabin keeps counting as committed until its standing return has been settled.
+    // Once the grouping has gone out to guests, each cabin runs like any normal session.
+    const record = tx.get('group', group);
+    session.terminalStop = record?.status === 'opened' ? 'settled' : 'pending';
+    leaveGroup(tx, group, session, now, reason);
+  }
   const certifiedRunMs = outcome === 'stopped' ? Math.max(0, Math.min(
     now, session.runDueAt, session.stop.requestedAt,
   ) - session.startedAt) : 0;
@@ -93,10 +109,10 @@ function finish(tx, state, session, command, now, outcome, reason) {
   });
 }
 
-function requireStop(tx, zone, state, session, signals, now, reason, actor = null) {
+export function requireStop(tx, zone, state, session, signals, now, reason, actor = null) {
   const previous = loadCommand(tx, session);
-  session.stop = { reason, actor, requestedAt: now, priorExpiry: previous.expiresAt };
-  if (session.phase === 'starting' && previous.firstDeliveredAt === null) {
+  session.stop = { reason, actor, requestedAt: now, priorExpiry: previous?.expiresAt ?? null };
+  if (session.phase === 'starting' && (previous === null || previous.firstDeliveredAt === null)) {
     finish(tx, state, session, previous, now, 'cancelled_before_delivery', reason);
     return;
   }
@@ -152,6 +168,13 @@ function stopReason(session, command, signals, state, zone, now) {
   if (state.maintenance) {
     return 'maintenance_enabled';
   }
+  if (command?.reserved && session.phase === 'starting') {
+    // A grouped start held for its peers is governed by the grouping, not the single-cabin timer.
+    if (signals.controller.generation !== session.controllerGeneration) {
+      return 'controller_binding_changed';
+    }
+    return null;
+  }
   const reasons = operationReasons(session, signals, zone);
   if (reasons.length) {
     return reasons[0];
@@ -177,6 +200,17 @@ export function reconcile(tx, zone, state, now) {
   }
   const session = getSession(tx, state.current);
   const command = loadCommand(tx, session);
+  if (session.group) {
+    const group = tx.get('group', session.group);
+    if (group && group.status === 'opening') {
+      // The grouping confirms every cabin together before any of them counts as running.
+      return;
+    }
+  }
+  if (command?.reserved) {
+    // A grouped start is still held back; the group decides when to release or abandon it.
+    return;
+  }
   if (session.phase === 'stopping') {
     settleStop(tx, zone, state, session, command, signals, now);
     return;

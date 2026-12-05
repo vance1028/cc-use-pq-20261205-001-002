@@ -32,15 +32,20 @@ npm start -- --layout samples/layout.json --credentials /path/to/local-credentia
 | 设备 | POST /v1/devices/{device}/batch | 提供最多 64 帧的 `frames` |
 | 控制器 | POST /v1/devices/{device}/poll | 提供 `generation`、`boot`，空闲时返回空指令 |
 | 值班员 | POST /v1/zones/{zone}/sessions | 提供 `program`、`guests`、`durationMs` |
+| 值班员 | POST /v1/groups | 登记编组：`program`、`durationMs`、`latestStartAt`、`coordinator`、`zones`（各舱 `zone`、`guests`）、`idleReleaseMs` |
+| 值班员 | POST /v1/groups/{group}/retry | 提供 `idleReleaseMs`，在原时限内重试仍可用的原编组 |
 | 值班员 | POST /v1/sessions/{session}/stop | 提供现场 `reason` |
 | 主管 | POST /v1/zones/{zone}/maintenance | 提供 `enabled` 和 `reason` |
 | 值班员 | POST /v1/zones/{zone}/holds/{hold}/ack | 提供 `reason`，登记接手处理 |
 | 主管 | POST /v1/zones/{zone}/holds/{hold}/clear | 提供 `reason`，检查恢复条件 |
-| 工作人员 | GET /v1/zones 和 GET /v1/zones/{zone} | 查看当前场次、阻断原因和设备证据 |
+| 工作人员 | GET /v1/zones 和 GET /v1/zones/{zone} | 查看当前场次、阻断原因、所属编组和设备证据 |
+| 工作人员 | GET /v1/groups 和 GET /v1/groups/{group} | 查看编组状态、仍缺的确认、已退回的舱、待确认的舱和能否重试 |
 | 工作人员 | GET /v1/sessions/{session} | 追踪场次、指令和结束结果 |
 | 工作人员 | GET /v1/events | 可按 `zone`、`device`、`session`、`kind` 过滤，以 `after` 和 `limit` 翻页 |
 | 工作人员 | GET /v1/handoff | 必填毫秒参数 `from`、`to`，可选 `zone` |
 
 主管可办理值班员操作。观察员有工作人员查询权限。设备凭据只能用于本设备，控制器单独具有取令能力。API 细节和节点端启动方式见 [现场设备协议](docs/protocol.md)。
+
+编组让一位讲解员把相邻两舱作为一场办理：登记时各舱人数、节目和统一的最晚开场时刻一起写入，编组内的舱在准备期间不能被其他工作人员另开单场。每个参与编组的舱仍用自己的门磁、人数和控制器回执确认准备，网关只有在全部舱都确认后才把各舱的开始指令放给控制器；准备较快的舱在此之前不会成为对客场次。准备失败或等不到共同开场时，网关释放未发出指令的舱，把可能仍在准备或播放的舱单独留置待确认，并允许在原 `latestStartAt` 之前重试仍有空的舱。值班员可从编组记录辨认 `waitingOn`、`released`、`pendingConfirmation` 与 `canRetry`，编组交接事件计入 `/v1/handoff` 的 `groupsAssigned`、`groupsOpened`、`groupsAbandoned`。
 
 交班窗口按网关记录时间采用左闭右开区间，最长 12 小时。请求、运行、结束分别归入发生转换的窗口。已确认运行时长取运行确认到最早的停场请求或计划结束时刻；未确认场次另计。报告中的当前舱况取查询当时的同一数据库读快照，`eventThrough` 对应该次读快照的事件上界。

@@ -81,6 +81,7 @@ export function rig(t, { mutableLayout = layoutData(), disk = false } = {}) {
       store.close();
       store = new EdgeStore(path, layout.fingerprint);
       edge = new ExhibitEdge(layout, store, () => clock);
+      return edge;
     },
   };
 }

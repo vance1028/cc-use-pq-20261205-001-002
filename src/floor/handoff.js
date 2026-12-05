@@ -19,6 +19,7 @@ function emptyTotals() {
     requested: 0, started: 0, stopped: 0, cancelledBeforeDelivery: 0,
     startInterrupted: 0, unconfirmed: 0,
     certifiedRunMs: 0, completedGuests: 0, holdsOpened: 0, holdsCleared: 0,
+    groupsAssigned: 0, groupsOpened: 0, groupsAbandoned: 0,
     finalReasons: {},
   };
 }
@@ -58,8 +59,13 @@ function reduce(tx, window, kind, targets, aggregate, apply) {
       return;
     }
     for (const event of events) {
-      apply(targets.get(event.zone), event);
-      apply(aggregate, event);
+      const target = event.zone === null ? aggregate : targets.get(event.zone);
+      if (target) {
+        apply(target, event);
+      }
+      if (target !== aggregate) {
+        apply(aggregate, event);
+      }
       after = event.id;
     }
   }
@@ -84,6 +90,9 @@ export function handoffReport(tx, layout, window, now, current) {
   reduce(tx, window, 'session_ended', targets, totals, classifyEnd);
   reduce(tx, window, 'safety_hold_opened', targets, totals, increment('holdsOpened'));
   reduce(tx, window, 'safety_hold_cleared', targets, totals, increment('holdsCleared'));
+  reduce(tx, window, 'group_requested', targets, totals, increment('groupsAssigned'));
+  reduce(tx, window, 'group_opened', targets, totals, increment('groupsOpened'));
+  reduce(tx, window, 'group_abandoned', targets, totals, increment('groupsAbandoned'));
   return {
     window,
     generatedAt: now,

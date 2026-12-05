@@ -2,7 +2,8 @@ import {
   absent, conflict, digest, EdgeError, errorBody, identifier, integer,
 } from '../wire/values.js';
 import {
-  decodeBatch, decodeFrame, decodeMaintenance, decodeNote, decodePair, decodePoll, decodeStart,
+  decodeBatch, decodeFrame, decodeGroup, decodeGroupRetry, decodeMaintenance, decodeNote,
+  decodePair, decodePoll, decodeStart,
 } from '../wire/protocol.js';
 import { acceptFrame, deviceView, pairDevice, requireBinding, zoneSignals } from '../floor/devices.js';
 import { displayReadiness } from '../floor/interlocks.js';
@@ -11,6 +12,10 @@ import { handoffReport, readWindow } from '../floor/handoff.js';
 import {
   getSession, loadFloor, reconcile, requestStop, saveFloor, sessionView, start,
 } from '../floor/sessions.js';
+import {
+  advanceGroups, createGroup, groupOccupant, groupView, loadGroup,
+  loadGroups, retryGroup,
+} from '../floor/groups.js';
 import { acknowledge, deliver } from '../control/outbox.js';
 
 function requireRole(principal, roles) {
@@ -37,9 +42,11 @@ function getDevice(layout, id) {
 
 function zoneResult(tx, zone, now) {
   const state = loadFloor(tx, zone);
+  const group = groupOccupant(tx, zone.id);
   return {
     id: zone.id, name: zone.name, capacity: zone.capacity,
-    ...displayReadiness(tx, zone, state, now),
+    ...displayReadiness(tx, zone, state, now, Boolean(group)),
+    group: group ? group.id : null,
     maintenance: state.maintenance,
     incident: state.incident,
     currentSession: state.current ? sessionView(tx, getSession(tx, state.current)) : null,
@@ -108,7 +115,7 @@ export class ExhibitEdge {
     const scope = `frames/${id}/${frame.generation}/${frame.boot}`;
     return this.store.write(tx => tx.once(scope, String(frame.seq), digest(frame), () => {
       const now = this.time(tx, true);
-      return this.editZone(tx, zone, now, state => {
+      const result = this.editZone(tx, zone, now, state => {
         const { usable, stream } = acceptFrame(tx, device, frame, now, this.layout);
         let ack = null;
         if (frame.kind === 'ack' && usable) {
@@ -117,6 +124,8 @@ export class ExhibitEdge {
         reconcile(tx, zone, state, now);
         return { seq: frame.seq, generation: frame.generation, usable, ack };
       });
+      advanceGroups(tx, this.layout, now);
+      return result;
     }));
   }
 
@@ -162,7 +171,12 @@ export class ExhibitEdge {
     const zone = getZone(this.layout, id);
     const input = decodeStart(body);
     return this.operatorAction(principal, HANDLERS, 'start', id, key, input,
-      (tx, now) => this.editZone(tx, zone, now, state => start(tx, zone, state, input, principal.id, now)));
+      (tx, now) => this.editZone(tx, zone, now, state => {
+        if (groupOccupant(tx, id)) {
+          conflict('admission_blocked', 'The zone is not ready for this group', { reasons: ['group_reserved'] });
+        }
+        return sessionView(tx, start(tx, zone, state, input, principal.id, now));
+      }));
   }
 
   end(principal, id, key, body) {
@@ -170,9 +184,51 @@ export class ExhibitEdge {
     return this.operatorAction(principal, HANDLERS, 'stop', id, key, input, (tx, now) => {
       const session = getSession(tx, id);
       const zone = getZone(this.layout, session.zone);
-      return this.editZone(tx, zone, now, state =>
+      const result = this.editZone(tx, zone, now, state =>
         requestStop(tx, zone, state, getSession(tx, id), now, input, principal.id));
+      advanceGroups(tx, this.layout, now);
+      return result;
     });
+  }
+
+  assignGroup(principal, key, body) {
+    const input = decodeGroup(body);
+    for (const spec of input.zones) {
+      getZone(this.layout, spec.zone);
+    }
+    return this.operatorAction(principal, HANDLERS, 'group_assign', 'groups', key, input,
+      (tx, now) => {
+        const group = createGroup(tx, this.layout, input, principal.id, now);
+        advanceGroups(tx, this.layout, now);
+        return groupView(loadGroup(tx, group.id));
+      });
+  }
+
+  retry(principal, id, key, body) {
+    const input = decodeGroupRetry(body);
+    return this.operatorAction(principal, HANDLERS, 'group_retry', id, key, input,
+      (tx, now) => {
+        const group = retryGroup(tx, this.layout, loadGroup(tx, id), input, principal.id, now);
+        advanceGroups(tx, this.layout, now);
+        return groupView(loadGroup(tx, group.id));
+      });
+  }
+
+  groups(principal) {
+    requireRole(principal, STAFF);
+    return this.store.read(tx => {
+      const now = this.time(tx);
+      return {
+        venue: this.layout.venue,
+        now,
+        groups: loadGroups(tx).map(group => groupView(group)),
+      };
+    });
+  }
+
+  group(principal, id) {
+    requireRole(principal, STAFF);
+    return this.store.read(tx => groupView(loadGroup(tx, id)));
   }
 
   maintenance(principal, id, key, body) {
@@ -182,6 +238,7 @@ export class ExhibitEdge {
       (tx, now) => this.editZone(tx, zone, now, state => {
         const result = changeMaintenance(tx, zone, state, zoneSignals(tx, zone, now), now, input, principal.id);
         reconcile(tx, zone, state, now);
+        advanceGroups(tx, this.layout, now);
         return { ...result, current: state.current };
       }));
   }
@@ -190,8 +247,12 @@ export class ExhibitEdge {
     const zone = getZone(this.layout, id);
     const input = decodeNote(body, 'acknowledge');
     return this.operatorAction(principal, HANDLERS, 'incident_ack', `${id}/${incidentId}`, key, input,
-      (tx, now) => this.editZone(tx, zone, now, state =>
-        acknowledgeHold(tx, zone, state, now, incidentId, input, principal.id)));
+      (tx, now) => {
+        const result = this.editZone(tx, zone, now, state =>
+          acknowledgeHold(tx, zone, state, now, incidentId, input, principal.id));
+        advanceGroups(tx, this.layout, now);
+        return result;
+      });
   }
 
   clearIncident(principal, id, incidentId, key, body) {
@@ -202,7 +263,9 @@ export class ExhibitEdge {
         if (state.incident?.id !== incidentId) {
           conflict('hold_changed', 'Refresh the zone and identify the current safety hold');
         }
-        return clearHold(tx, zone, state, zoneSignals(tx, zone, now), now, input, principal.id);
+        const result = clearHold(tx, zone, state, zoneSignals(tx, zone, now), now, input, principal.id);
+        advanceGroups(tx, this.layout, now);
+        return result;
       }));
   }
 
@@ -280,6 +343,7 @@ export class ExhibitEdge {
       for (const zone of this.layout.zones.values()) {
         this.editZone(tx, zone, now, () => {});
       }
+      advanceGroups(tx, this.layout, now);
     });
   }
 }

@@ -111,6 +111,8 @@ const routes = [
   ['GET', /^\/v1\/zones\/([^/]+)$/, (edge, ctx, id) => edge.zone(ctx.principal, id)],
   ['GET', /^\/v1\/devices\/([^/]+)$/, (edge, ctx, id) => edge.device(ctx.principal, id)],
   ['GET', /^\/v1\/sessions\/([^/]+)$/, (edge, ctx, id) => edge.session(ctx.principal, id)],
+  ['GET', /^\/v1\/groups$/, (edge, ctx) => edge.groups(ctx.principal)],
+  ['GET', /^\/v1\/groups\/([^/]+)$/, (edge, ctx, id) => edge.group(ctx.principal, id)],
   ['GET', /^\/v1\/events$/, (edge, ctx) => edge.events(ctx.principal, eventFilter(ctx.url.searchParams))],
   ['GET', /^\/v1\/handoff$/, (edge, ctx) => edge.handoff(ctx.principal, handoffFilter(ctx.url.searchParams))],
   ['POST', /^\/v1\/devices\/([^/]+)\/pair$/, (edge, ctx, id) => edge.pair(ctx.principal, id, ctx.key, ctx.body)],
@@ -119,6 +121,8 @@ const routes = [
   ['POST', /^\/v1\/devices\/([^/]+)\/poll$/, (edge, ctx, id) => edge.poll(ctx.principal, id, ctx.body)],
   ['POST', /^\/v1\/zones\/([^/]+)\/sessions$/, (edge, ctx, id) => edge.begin(ctx.principal, id, ctx.key, ctx.body)],
   ['POST', /^\/v1\/sessions\/([^/]+)\/stop$/, (edge, ctx, id) => edge.end(ctx.principal, id, ctx.key, ctx.body)],
+  ['POST', /^\/v1\/groups$/, (edge, ctx) => edge.assignGroup(ctx.principal, ctx.key, ctx.body)],
+  ['POST', /^\/v1\/groups\/([^/]+)\/retry$/, (edge, ctx, id) => edge.retry(ctx.principal, id, ctx.key, ctx.body)],
   ['POST', /^\/v1\/zones\/([^/]+)\/maintenance$/, (edge, ctx, id) => edge.maintenance(ctx.principal, id, ctx.key, ctx.body)],
   ['POST', /^\/v1\/zones\/([^/]+)\/holds\/([^/]+)\/ack$/, (edge, ctx, id, incident) =>
     edge.acknowledgeIncident(ctx.principal, id, incident, ctx.key, ctx.body)],
@@ -151,28 +155,32 @@ async function dispatch(edge, authenticate, req, res) {
     res.setHeader('WWW-Authenticate', 'Bearer');
     throw bodyError('unauthorized', 'Valid bearer credentials are required', 401);
   }
+  const candidates = [];
   for (const [verb, pattern, execute] of routes) {
     const match = pattern.exec(url.pathname);
-    if (!match) {
-      continue;
+    if (match) {
+      candidates.push({ verb, match, execute });
     }
-    if (method !== verb) {
-      res.setHeader('Allow', verb === 'GET' ? 'GET, HEAD' : verb);
+  }
+  const route = candidates.find(item => item.verb === method);
+  if (!route) {
+    if (candidates.length) {
+      res.setHeader('Allow',
+        candidates.map(item => item.verb === 'GET' ? 'GET, HEAD' : item.verb).join(', '));
       throw bodyError('method_not_allowed', 'This route does not support the requested method', 405);
     }
-    if (url.search && !['/v1/events', '/v1/handoff'].includes(url.pathname)) {
-      throw bodyError('invalid_query', 'This route does not take query parameters');
-    }
-    const ids = match.slice(1).map(id => identifier(id, 'path identifier'));
-    const context = { principal, url, key: req.headers['idempotency-key'] };
-    if (method === 'POST') {
-      context.body = await readBody(req);
-    }
-    const result = execute(edge, context, ...ids);
-    writeJson(res, 200, result, head);
-    return;
+    throw bodyError('not_found', 'Unknown route', 404);
   }
-  throw bodyError('not_found', 'Unknown route', 404);
+  if (url.search && !['/v1/events', '/v1/handoff'].includes(url.pathname)) {
+    throw bodyError('invalid_query', 'This route does not take query parameters');
+  }
+  const ids = route.match.slice(1).map(id => identifier(id, 'path identifier'));
+  const context = { principal, url, key: req.headers['idempotency-key'] };
+  if (method === 'POST') {
+    context.body = await readBody(req);
+  }
+  const result = route.execute(edge, context, ...ids);
+  writeJson(res, 200, result, head);
 }
 
 export function createHttpServer(edge, authenticate, onError = console.error) {

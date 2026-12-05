@@ -7,7 +7,7 @@ export function createCommand(tx, zone, operation, action, signal, state, now) {
   const ordinal = state.commandCounter + 1;
   const id = `cmd-${tx.record('command_created', now, {
     zone: zone.id, session: operation.id, device: signal.id,
-    action, ordinal, generation: signal.generation,
+    action, ordinal, generation: signal.generation, group: operation.group ?? null,
   })}`;
   state.commandCounter = ordinal;
   const deadlineMs = action === 'start' ? zone.startTimeoutMs : zone.stopTimeoutMs;
@@ -33,7 +33,24 @@ export function createCommand(tx, zone, operation, action, signal, state, now) {
     command.program = operation.program;
     command.durationMs = operation.durationMs;
   }
+  if (operation.group && action === 'start') {
+    // A grouped start stays out of reach of the controller until every grouped cabin is ready.
+    command.group = operation.group;
+    command.groupOrdinal = operation.groupOrdinal;
+    command.reserved = true;
+    command.releasedAt = null;
+  }
   tx.put('command', id, command);
+  return command;
+}
+
+export function releaseStart(tx, command, now) {
+  if (!command.reserved || command.resolvedAt !== null) {
+    return command;
+  }
+  command.reserved = false;
+  command.releasedAt = now;
+  tx.put('command', command.id, command);
   return command;
 }
 
@@ -60,8 +77,8 @@ export function expireCommand(tx, command, now, reason) {
 export function deliver(tx, zone, operation, device, binding, now) {
   const command = loadCommand(tx, operation);
   if (!command || command.device !== device.id || command.generation !== binding.generation ||
-      !AVAILABLE.has(command.status) || command.resolvedAt !== null || now >= command.expiresAt ||
-      now < command.nextDeliveryAt) {
+      !AVAILABLE.has(command.status) || command.resolvedAt !== null || command.reserved === true ||
+      now >= command.expiresAt || now < command.nextDeliveryAt) {
     return { command: null, now };
   }
   command.status = 'delivered';
@@ -143,6 +160,9 @@ export function commandView(command) {
     status: command.status,
     expiresAt: command.expiresAt,
     attempts: command.attempt,
+    reserved: Boolean(command.reserved),
+    group: command.group ?? null,
+    groupOrdinal: command.groupOrdinal ?? null,
     firstDeliveredAt: command.firstDeliveredAt,
     acknowledgedAt: command.acknowledgedAt,
     rejectionReason: command.acknowledgement?.reason ?? null,

@@ -52,6 +52,10 @@ class Transaction {
     return row ? JSON.parse(row.payload) : null;
   }
 
+  list(kind) {
+    return this.statements.list.all(kind).map(row => JSON.parse(row.payload));
+  }
+
   put(kind, id, payload) {
     this.assertWritable();
     this.statements.put.run(kind, id, JSON.stringify(payload));
@@ -140,6 +144,7 @@ class Transaction {
 function statements(db) {
   return {
     get: db.prepare('SELECT payload FROM entity WHERE kind = ? AND id = ?'),
+    list: db.prepare('SELECT payload FROM entity WHERE kind = ? ORDER BY id'),
     put: db.prepare(`
       INSERT INTO entity VALUES (?, ?, ?) ON CONFLICT (kind, id) DO UPDATE SET payload = excluded.payload
     `),

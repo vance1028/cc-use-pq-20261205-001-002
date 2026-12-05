@@ -19,13 +19,16 @@ export function signalReasons(signals, zone) {
   return problems;
 }
 
-export function admissionReasons(state, signals, zone, requestedGuests) {
+export function admissionReasons(state, signals, zone, requestedGuests, groupOccupied = false) {
   const reasons = signalReasons(signals, zone);
   if (state.maintenance) {
     reasons.push('maintenance');
   }
   if (state.incident) {
     reasons.push('safety_hold');
+  }
+  if (groupOccupied) {
+    reasons.push('group_reserved');
   }
   if (state.current) {
     reasons.push('session_active');
@@ -92,9 +95,42 @@ export function clearReasons(state, signals, zone, now) {
   return reasons;
 }
 
-export function displayReadiness(tx, zone, state, now) {
+export function groupReadiness(zone, state, signal) {
+  const problems = [];
+  for (const [role, entry] of Object.entries(signal)) {
+    if (entry.status !== 'fresh') {
+      problems.push(`${role}_${entry.status}`);
+    }
+  }
+  if (state.maintenance) {
+    problems.push('maintenance');
+  }
+  if (state.incident) {
+    problems.push('safety_hold');
+  }
+  const controller = signal.controller;
+  if (controller.status === 'fresh') {
+    if (controller.sample.mode === 'fault') {
+      problems.push('controller_fault');
+    } else if (controller.sample.mode !== 'idle') {
+      // A retained playback from an earlier attempt must reach idle before a new start is issued.
+      problems.push('controller_not_idle');
+    }
+  }
+  const guard = signal.guard;
+  if (guard.status === 'fresh' && !guard.sample.closed) {
+    problems.push('guard_open');
+  }
+  const occupancy = signal.occupancy;
+  if (occupancy.status === 'fresh' && occupancy.sample.count !== zone.guests) {
+    problems.push('guest_count_mismatch');
+  }
+  return problems;
+}
+
+export function displayReadiness(tx, zone, state, now, groupOccupied = false) {
   const signals = zoneSignals(tx, zone, now);
-  const reasons = admissionReasons(state, signals, zone);
+  const reasons = admissionReasons(state, signals, zone, undefined, groupOccupied);
   return {
     canOpen: reasons.length === 0,
     reasons,

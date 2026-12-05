@@ -87,6 +87,34 @@ export function decodeStart(value) {
   };
 }
 
+function groupZone(value, index) {
+  const path = `group.zones[${index}]`;
+  requiredKeys(value, ['zone', 'guests'], [], path);
+  return {
+    zone: identifier(value.zone, `${path}.zone`),
+    guests: integer(value.guests, `${path}.guests`, 1, 100),
+  };
+}
+
+export function decodeGroup(value) {
+  requiredKeys(value, [
+    'program', 'durationMs', 'latestStartAt', 'coordinator', 'zones', 'idleReleaseMs',
+  ], [], 'group');
+  return {
+    program: identifier(value.program, 'group.program'),
+    durationMs: integer(value.durationMs, 'group.durationMs', 1, 7_200_000),
+    latestStartAt: integer(value.latestStartAt, 'group.latestStartAt'),
+    coordinator: identifier(value.coordinator, 'group.coordinator'),
+    zones: list(value.zones, 'group.zones', 2, 16).map(groupZone),
+    idleReleaseMs: integer(value.idleReleaseMs, 'group.idleReleaseMs', 500, 60_000),
+  };
+}
+
+export function decodeGroupRetry(value) {
+  requiredKeys(value, ['idleReleaseMs'], [], 'retry');
+  return { idleReleaseMs: integer(value.idleReleaseMs, 'retry.idleReleaseMs', 500, 60_000) };
+}
+
 export function decodeNote(value, path) {
   requiredKeys(value, ['reason'], [], path);
   return { reason: label(value.reason, `${path}.reason`) };
